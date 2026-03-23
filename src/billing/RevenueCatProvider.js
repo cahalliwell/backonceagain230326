@@ -49,6 +49,7 @@ export function useRevenueCatController(appUserID, authReady) {
   const configureKeyRef = useRef(null);
   const configuringRef = useRef(false);
   const currentUserRef = useRef(null);
+  const identitySyncingRef = useRef(false);
   const revenueCatApiKey = useMemo(() => getRevenueCatApiKey(), []);
   const logPremiumOfferingsDebug = useCallback((sourceLabel, offeringsPayload) => {
     try {
@@ -92,14 +93,18 @@ export function useRevenueCatController(appUserID, authReady) {
   useEffect(() => {
     const Purchases = getPurchases();
     const PurchasesLogLevel = getPurchasesLogLevel();
+    const configureAppUserID = authReady && appUserID ? appUserID : null;
+    const configureKey = authReady ? `${revenueCatApiKey}:${configureAppUserID || "logged_out"}` : null; // CHANGED: tie configure timing to auth readiness and user identity.
     console.log("[RC DEBUG] configure precheck", {
       sdkAvailable: Boolean(Purchases),
       publicSdkKeyPresent: Boolean(revenueCatApiKey),
+      authReady,
+      configureAppUserID,
     });
-    if (!Purchases || !revenueCatApiKey) {
+    if (!Purchases || !revenueCatApiKey || !authReady || !configureKey) { // CHANGED: prevent anonymous configure before auth is ready.
       return;
     }
-    if (configureKeyRef.current === revenueCatApiKey || configuringRef.current) {
+    if (configureKeyRef.current === configureKey || configuringRef.current) {
       return;
     }
     configuringRef.current = true;
@@ -110,10 +115,14 @@ export function useRevenueCatController(appUserID, authReady) {
         if (Purchases.setLogLevel && PurchasesLogLevel?.WARN != null) {
           Purchases.setLogLevel(PurchasesLogLevel.WARN);
         }
-        await Purchases.configure({ apiKey: revenueCatApiKey });
+        await Purchases.configure({
+          apiKey: revenueCatApiKey,
+          appUserID: configureAppUserID || undefined,
+        }); // CHANGED: configure with authenticated appUserID immediately when available.
         if (cancelled) return;
-        console.log("[RC DEBUG] configure success");
-        configureKeyRef.current = revenueCatApiKey;
+        console.log("[RC DEBUG] configure success", { configureAppUserID });
+        configureKeyRef.current = configureKey;
+        currentUserRef.current = configureAppUserID;
         setConfigured(true);
         setLastError(null);
         try {
@@ -164,11 +173,11 @@ export function useRevenueCatController(appUserID, authReady) {
         listener();
       }
     };
-  }, [revenueCatApiKey, logPremiumOfferingsDebug]);
+  }, [appUserID, authReady, revenueCatApiKey, logPremiumOfferingsDebug]);
 
   useEffect(() => {
     const Purchases = getPurchases();
-    if (!Purchases || !isConfigured || !authReady) {
+    if (!Purchases || !isConfigured || !authReady || configuringRef.current || identitySyncingRef.current) {
       return;
     }
     if (appUserID && currentUserRef.current === appUserID) {
@@ -181,14 +190,23 @@ export function useRevenueCatController(appUserID, authReady) {
     let cancelled = false;
 
     const syncIdentity = async () => {
+      identitySyncingRef.current = true;
       try {
         if (appUserID) {
-          const result = await Purchases.logIn(appUserID);
+          const currentInfo = customerInfo || (await Purchases.getCustomerInfo()); // CHANGED: check the current RC user before calling logIn again.
           if (cancelled) return;
-          currentUserRef.current = appUserID;
-          const info = result?.customerInfo || result;
-          if (info) {
-            setCustomerInfo(info);
+          const currentRevenueCatUserID = currentInfo?.appUserID || currentInfo?.originalAppUserId || null;
+          if (currentRevenueCatUserID === appUserID) {
+            currentUserRef.current = appUserID;
+            setCustomerInfo(currentInfo);
+          } else {
+            const result = await Purchases.logIn(appUserID);
+            if (cancelled) return;
+            currentUserRef.current = appUserID;
+            const info = result?.customerInfo || result;
+            if (info) {
+              setCustomerInfo(info);
+            }
           }
         } else {
           const info = await Purchases.logOut();
@@ -196,12 +214,18 @@ export function useRevenueCatController(appUserID, authReady) {
           currentUserRef.current = null;
           setCustomerInfo(info);
         }
-        setLastError(null);
+        const refreshedInfo = await Purchases.getCustomerInfo(); // CHANGED: always refresh entitlement state after identity changes.
+        if (!cancelled) {
+          setCustomerInfo(refreshedInfo);
+          setLastError(null);
+        }
       } catch (error) {
         console.log("RevenueCat identity sync error:", error?.message || error);
         if (!cancelled) {
           setLastError(error);
         }
+      } finally {
+        identitySyncingRef.current = false;
       }
     };
 
@@ -210,7 +234,7 @@ export function useRevenueCatController(appUserID, authReady) {
     return () => {
       cancelled = true;
     };
-  }, [appUserID, authReady, isConfigured]);
+  }, [appUserID, authReady, customerInfo, isConfigured]);
 
   useEffect(() => {
     const Purchases = getPurchases();
@@ -278,12 +302,16 @@ export function useRevenueCatController(appUserID, authReady) {
   const purchasePackage = useCallback(
     async (target) => {
       const Purchases = getPurchases();
-      if (!Purchases || !isConfigured) {
+      if (!Purchases || !isConfigured || !authReady || !appUserID) { // CHANGED: block purchases until SDK, auth, and appUserID are all ready.
         const error = new Error("Purchases not ready. Please try again shortly.");
         const notReadyReason = !Purchases
           ? "sdk_unavailable"
           : !isConfigured
           ? "sdk_not_configured"
+          : !authReady
+          ? "auth_not_ready"
+          : !appUserID
+          ? "missing_app_user_id"
           : "unknown_not_ready";
         console.log("[RC DEBUG] premium purchase blocked: purchases not ready", {
           notReadyReason,
@@ -292,6 +320,8 @@ export function useRevenueCatController(appUserID, authReady) {
           publicSdkKeyPresent: Boolean(revenueCatApiKey),
           activeAction: busyState.action,
           hasOfferings: Boolean(offerings),
+          authReady,
+          appUserID,
         });
         setLastError(error);
         return { success: false, error };
@@ -329,8 +359,16 @@ export function useRevenueCatController(appUserID, authReady) {
       try {
         const result = await Purchases.purchasePackage(resolved);
         const info = result?.customerInfo || result;
-        if (info) {
-          setCustomerInfo(info);
+        const refreshedInfo = await Purchases.getCustomerInfo(); // CHANGED: re-fetch customer info so success depends on fresh premium entitlement data.
+        const activeInfo = refreshedInfo || info;
+        if (activeInfo) {
+          setCustomerInfo(activeInfo);
+        }
+        const premiumEntitlement = activeInfo?.entitlements?.active?.[REVENUECAT_CONFIG.entitlementIds.premium];
+        if (!premiumEntitlement) {
+          const error = new Error("Purchase completed, but premium entitlement is not active yet. Please try restore or reopen the paywall."); // CHANGED: do not report false success before the premium entitlement is active.
+          setLastError(error);
+          return { success: false, error, result };
         }
         setLastError(null);
         return { success: true, result };
@@ -345,7 +383,7 @@ export function useRevenueCatController(appUserID, authReady) {
         setBusyState({ busy: false, action: null, targetId: null });
       }
     },
-    [isConfigured, offerings, revenueCatApiKey, busyState.action, logPremiumOfferingsDebug]
+    [appUserID, authReady, isConfigured, offerings, revenueCatApiKey, busyState.action, logPremiumOfferingsDebug]
   );
 
   const restorePurchases = useCallback(async () => {
@@ -358,11 +396,13 @@ export function useRevenueCatController(appUserID, authReady) {
     setBusyState({ busy: true, action: "restore", targetId: null });
     try {
       const info = await Purchases.restorePurchases();
-      if (info) {
-        setCustomerInfo(info);
+      const refreshedInfo = await Purchases.getCustomerInfo(); // CHANGED: refresh customer info after restore so UI uses the latest entitlements.
+      const activeInfo = refreshedInfo || info;
+      if (activeInfo) {
+        setCustomerInfo(activeInfo);
       }
       setLastError(null);
-      return { success: true, result: info };
+      return { success: true, result: activeInfo };
     } catch (error) {
       console.log("RevenueCat restore error:", error?.message || error);
       setLastError(error);
